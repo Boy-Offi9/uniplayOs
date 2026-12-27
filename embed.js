@@ -90,11 +90,11 @@ class UniplayOSEmbed {
   
   getOSUrl() {
     const params = new URLSearchParams();
-    
+
     if (this.source) {
       params.set('source', this.source);
     }
-    
+
     if (this.sources.length > 0) {
       params.set('sources', JSON.stringify(this.sources));
     }
@@ -102,23 +102,31 @@ class UniplayOSEmbed {
     if (this.subtitles.length > 0) {
       params.set('subtitles', JSON.stringify(this.subtitles));
     }
-    
+
     if (this.theme) {
       params.set('theme', this.theme);
     }
-    
+
     params.set('downloads', this.allowDownloads ? 'true' : 'false');
-    
+
     if (this.autoplay) {
       params.set('autoplay', 'true');
     }
-    
+
     if (this.debug) {
       params.set('debug', 'true');
     }
-    
-    const baseUrl = String(this.baseUrl || SCRIPT_ORIGIN || window.location.origin).replace(/\/+$/, '');
-    this.playerOrigin = new URL(baseUrl).origin;
+
+    // A broken baseUrl option must not crash the host page with an uncaught
+    // URL parse error; fall back to the serving origin instead.
+    let baseUrl = String(this.baseUrl || SCRIPT_ORIGIN || window.location.origin).replace(/\/+$/, '');
+    try {
+      this.playerOrigin = new URL(baseUrl).origin;
+    } catch (err) {
+      console.error('UniplayOS: invalid baseUrl option, falling back to the page origin');
+      baseUrl = window.location.origin.replace(/\/+$/, '');
+      this.playerOrigin = window.location.origin;
+    }
     return `${baseUrl}/player.html?${params.toString()}`;
   }
   

@@ -279,18 +279,28 @@ function readBody(response, limit) {
   });
 }
 
-function decodeBody(buffer, encoding) {
+export function decodeBody(buffer, encoding) {
   const options = { maxOutputLength: MAX_MANIFEST_BYTES };
-  switch ((encoding || '').toLowerCase()) {
-    case 'gzip':
-    case 'x-gzip':
-      return zlib.gunzipSync(buffer, options);
-    case 'deflate':
-      return zlib.inflateSync(buffer, options);
-    case 'br':
-      return zlib.brotliDecompressSync(buffer, options);
-    default:
-      return buffer;
+  // zlib throws a bare RangeError when the decompressed body busts the output
+  // cap (a decompression bomb); turn it into a proper status-carrying error so
+  // the client sees 502 "manifest too large", not a generic upstream failure.
+  try {
+    switch ((encoding || '').toLowerCase()) {
+      case 'gzip':
+      case 'x-gzip':
+        return zlib.gunzipSync(buffer, options);
+      case 'deflate':
+        return zlib.inflateSync(buffer, options);
+      case 'br':
+        return zlib.brotliDecompressSync(buffer, options);
+      default:
+        return buffer;
+    }
+  } catch (err) {
+    if (err instanceof RangeError || /allocation|output length/i.test(err.message)) {
+      throw httpError(502, 'manifest too large');
+    }
+    throw err;
   }
 }
 

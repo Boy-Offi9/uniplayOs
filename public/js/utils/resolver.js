@@ -67,7 +67,7 @@ class Resolver {
   getReferer(url) {
     try {
       const u = new URL(url);
-      return `${u.protocol}//${u.hostname}`;
+      return `${u.protocol}//${u.host}`;
     } catch {
       return '';
     }
@@ -107,3 +107,5 @@ class Resolver {
 if (typeof window !== 'undefined') {
   window.Resolver = Resolver;
 }
+
+export { Resolver };

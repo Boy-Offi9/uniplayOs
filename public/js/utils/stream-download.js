@@ -204,6 +204,16 @@ class StreamDownloader extends Downloader {
     return written;
   }
 
+  // Segment, key and map URLs are fetched through the proxy unless they are
+  // same-origin/blob/data. This is what makes playlists that reach us UNREWRITTEN
+  // (e.g. an upstream serving the manifest with a wrong content-type, so the proxy
+  // passes it through instead of rewriting) still downloadable: relative segment
+  // lines resolve against the real manifest origin here, and every fetch below
+  // goes through the proxy instead of straight cross-origin (CORS) requests.
+  _proxiedUrl(url) {
+    return this._needsProxy(url) ? `${this.proxyBase}?url=${encodeURIComponent(url)}` : url;
+  }
+
   async _fetchItem(item, signal) {
     let lastError;
     let rateLimited = 0;
@@ -214,7 +224,7 @@ class StreamDownloader extends Downloader {
         if (item.range) headers.Range = `bytes=${item.range.start}-${item.range.end}`;
 
         if (this.limiter) await this.limiter.acquire({ signal });
-        const response = await fetch(item.url, { signal, headers });
+        const response = await fetch(this._proxiedUrl(item.url), { signal, headers });
         if (this.limiter) this.limiter.update(response);
 
         // A long HLS/DASH download can legitimately hit the proxy's per-IP limit.
@@ -282,7 +292,7 @@ class StreamDownloader extends Downloader {
 
     if (!this.keyCache.has(key.uri)) {
       const promise = (async () => {
-        const response = await fetch(key.uri, { signal });
+        const response = await fetch(this._proxiedUrl(key.uri), { signal });
         if (!response.ok) throw await this._errorFromResponse(response);
         const raw = new Uint8Array(await response.arrayBuffer());
         if (raw.length !== 16) throw new Error('Unexpected encryption key size');
@@ -313,13 +323,8 @@ class StreamDownloader extends Downloader {
     return iv;
   }
 
-  _manifestUrl(url) {
-    const target = this._needsProxy(url) ? `${this.proxyBase}?url=${encodeURIComponent(url)}` : url;
-    return new URL(target, window.location.href).href;
-  }
-
   async _fetchText(url) {
-    const response = await fetch(url, { signal: this.controller.signal });
+    const response = await fetch(this._proxiedUrl(url), { signal: this.controller.signal });
     if (!response.ok) throw await this._errorFromResponse(response);
     return response.text();
   }
@@ -482,14 +487,17 @@ class StreamDownloader extends Downloader {
   }
 
   async _planHls(url) {
-    const manifestUrl = this._manifestUrl(url);
-    const text = await this._fetchText(manifestUrl);
+    // Parse against the raw manifest URL: rewritten (proxied) playlists carry
+    // absolute proxy URLs so the base is irrelevant there, and raw playlists
+    // resolve relative segment lines against the real origin, which every
+    // fetch then wraps with _proxiedUrl.
+    const text = await this._fetchText(url);
 
     if (!text.includes('#EXT-X-STREAM-INF')) {
-      return { outputs: [this._hlsOutput(StreamDownloader.parseHlsMedia(text, manifestUrl), 'video')] };
+      return { outputs: [this._hlsOutput(StreamDownloader.parseHlsMedia(text, url), 'video')] };
     }
 
-    const master = StreamDownloader.parseHlsMaster(text, manifestUrl);
+    const master = StreamDownloader.parseHlsMaster(text, url);
     if (!master.variants.length) throw new Error('No playable variants found in the playlist');
 
     const variant = StreamDownloader.pickByHeight(master.variants, this.preferredHeight);
@@ -649,8 +657,7 @@ class StreamDownloader extends Downloader {
   }
 
   async _planDash(url) {
-    const manifestUrl = this._manifestUrl(url);
-    const text = await this._fetchText(manifestUrl);
+    const text = await this._fetchText(url);
     const document = new DOMParser().parseFromString(text, 'application/xml');
 
     if (document.getElementsByTagName('parsererror').length) throw new Error('Could not read the DASH manifest');
@@ -695,7 +702,7 @@ class StreamDownloader extends Downloader {
         role: kind,
         extension: kind === 'video' ? (webm ? 'webm' : 'mp4') : (webm ? 'weba' : 'm4a'),
         type: mime,
-        items: StreamDownloader.dashItems(candidate.representation, [root, period, candidate.set], manifestUrl, totalSeconds),
+        items: StreamDownloader.dashItems(candidate.representation, [root, period, candidate.set], url, totalSeconds),
       };
     };
 
@@ -762,3 +769,5 @@ class MemorySink {
 if (typeof window !== 'undefined') {
   window.StreamDownloader = StreamDownloader;
 }
+
+export { StreamDownloader };

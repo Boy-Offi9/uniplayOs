@@ -5,6 +5,9 @@ class Downloader {
     this.onComplete = options.onComplete || null;
     this.onError = options.onError || null;
     this.largeFileThreshold = options.largeFileThreshold || 256 * 1024 * 1024;
+    // Streams without a content-length always land in the memory path; without a
+    // cap they would buffer unbounded and kill the tab.
+    this.maxInMemoryBytes = options.maxInMemoryBytes || 2 * 1024 * 1024 * 1024;
     this.controller = null;
   }
 
@@ -86,6 +89,10 @@ class Downloader {
         if (done) break;
         chunks.push(value);
         received += value.length;
+        if (received > this.maxInMemoryBytes) {
+          reader.cancel().catch(() => {});
+          throw new Error('Too large to assemble in memory. Use a Chromium-based browser to save straight to disk.');
+        }
         this._progress(received, total);
       }
     } catch (err) {
@@ -234,3 +241,5 @@ class Downloader {
 if (typeof window !== 'undefined') {
   window.Downloader = Downloader;
 }
+
+export { Downloader };
