@@ -137,7 +137,7 @@ async function assertSafeUrl(rawUrl) {
 
   if (net.isIP(hostname)) {
     if (isBlockedAddress(hostname)) throw httpError(403, 'target host not allowed');
-    return;
+    return { parsed, address: hostname, family: net.isIP(hostname) };
   }
 
   let addresses;
@@ -147,17 +147,49 @@ async function assertSafeUrl(rawUrl) {
     throw httpError(400, 'could not resolve host');
   }
 
-  if (addresses.some((entry) => isBlockedAddress(entry.address))) {
+  // The connection must use one of the addresses validated here. Resolving
+  // again at connect time would let a rebinding DNS server answer the guard
+  // with a public address and hand the socket a private one.
+  const allowed = pickAllowedAddress(addresses);
+  if (!allowed) {
     throw httpError(403, 'target host not allowed');
   }
+
+  return { parsed, address: allowed.address, family: allowed.family };
 }
 
-function requestOnce(target, headers, signal) {
+// First allowed address, IPv4 preferred: dual answers come back verbatim
+// (usually IPv6 first) and IPv6 egress is far less reliable on hosts.
+export function pickAllowedAddress(entries) {
+  let firstAllowedV6 = null;
+  for (const entry of entries) {
+    if (isBlockedAddress(entry.address)) continue;
+    if (entry.family === 4) return entry;
+    if (!firstAllowedV6) firstAllowedV6 = entry;
+  }
+  return firstAllowedV6;
+}
+
+export function requestOnce(target, headers, signal, pinned) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(target);
     const transport = parsed.protocol === 'https:' ? https : http;
     const options = { method: 'GET', headers, signal };
-    if (!CF_WORKER_URL) options.lookup = safeLookup;
+    // With a validated address there is no second lookup at all; without one
+    // (the CF worker path, where the worker owns the connection) fall back to
+    // the guarded lookup.
+    if (!CF_WORKER_URL) {
+      // The pinned lookup answers in whichever shape net asked for: when it
+      // probes with {all:true} (autoSelectFamily) it wants an array, the
+      // classic path wants (address, family). Either way the answer is the
+      // address the guard validated, never a fresh DNS lookup.
+      options.lookup = pinned
+        ? (host, opts, cb) => {
+            if (opts && opts.all) return cb(null, [{ address: pinned.address, family: pinned.family }]);
+            return cb(null, pinned.address, pinned.family);
+          }
+        : safeLookup;
+    }
     const request = transport.request(parsed, options, resolve);
     request.on('error', reject);
     request.end();
@@ -168,12 +200,12 @@ function isAbortError(error) {
   return error.name === 'AbortError' || error.code === 'ABORT_ERR';
 }
 
-async function requestWithRetry(target, headers, signal) {
+async function requestWithRetry(target, headers, signal, pinned) {
   let lastError;
 
   for (let attempt = 0; attempt <= SEGMENT_RETRY_COUNT; attempt++) {
     try {
-      const response = await requestOnce(target, headers, signal);
+      const response = await requestOnce(target, headers, signal, pinned);
       if (response.statusCode >= 500 && attempt < SEGMENT_RETRY_COUNT) {
         response.resume();
         await sleep(SEGMENT_RETRY_DELAY_MS);
@@ -196,14 +228,17 @@ async function fetchUpstream(startUrl, headers, signal) {
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     // Target is re-validated on every hop, including redirect hops: scheme
     // allowlist, private-address DNS resolution and blocked-host checks.
-    // codeql[js/request-forgery]
-    await assertSafeUrl(current);
+    // The validated address is pinned for the socket so a rebinding DNS
+    // server cannot hand the guard a public answer and the connection a
+    // private one. codeql[js/request-forgery]
+    const validated = await assertSafeUrl(current);
+    const pinned = validated ? { address: validated.address, family: validated.family } : null;
 
     const target = CF_WORKER_URL
       ? `${CF_WORKER_URL}?url=${encodeURIComponent(current)}`
       : current;
 
-    const response = await requestWithRetry(target, headers, signal);
+    const response = await requestWithRetry(target, headers, signal, pinned);
     const location = response.headers.location;
 
     if (response.statusCode >= 300 && response.statusCode < 400 && location) {
@@ -244,18 +279,28 @@ function readBody(response, limit) {
   });
 }
 
-function decodeBody(buffer, encoding) {
+export function decodeBody(buffer, encoding) {
   const options = { maxOutputLength: MAX_MANIFEST_BYTES };
-  switch ((encoding || '').toLowerCase()) {
-    case 'gzip':
-    case 'x-gzip':
-      return zlib.gunzipSync(buffer, options);
-    case 'deflate':
-      return zlib.inflateSync(buffer, options);
-    case 'br':
-      return zlib.brotliDecompressSync(buffer, options);
-    default:
-      return buffer;
+  // zlib throws a bare RangeError when the decompressed body busts the output
+  // cap (a decompression bomb); turn it into a proper status-carrying error so
+  // the client sees 502 "manifest too large", not a generic upstream failure.
+  try {
+    switch ((encoding || '').toLowerCase()) {
+      case 'gzip':
+      case 'x-gzip':
+        return zlib.gunzipSync(buffer, options);
+      case 'deflate':
+        return zlib.inflateSync(buffer, options);
+      case 'br':
+        return zlib.brotliDecompressSync(buffer, options);
+      default:
+        return buffer;
+    }
+  } catch (err) {
+    if (err instanceof RangeError || /allocation|output length/i.test(err.message)) {
+      throw httpError(502, 'manifest too large');
+    }
+    throw err;
   }
 }
 
